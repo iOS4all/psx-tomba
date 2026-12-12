@@ -1,0 +1,67 @@
+name: Arabic build
+
+# Builds the Arabic AppImage from this fork whenever upstream psx-tomba or psxport moves: this branch (the Arabic
+# commit plus this build) is replayed on upstream psx-tomba `main`, arabic/psxport-arabic.patch on upstream psxport
+# `main`, built in upstream's AppImage container and published as a release. Nothing is pushed back; a replay that no longer applies fails the run (and GitHub
+# mails the owner) so the patches can be refreshed. Once upstream merges Arabic support this is no longer needed.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_TITLE: https://github.com/SomeoneIsWorking/psx-tomba.git
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out the Arabic branch
+        uses: actions/checkout@v4
+        with:
+          ref: arabic-build
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Replay it on upstream main
+        run: |
+          git config user.name "Arabic build"
+          git config user.email "arabic-build@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_TITLE"
+          git fetch --quiet upstream main
+          git rebase upstream/main
+          echo "TITLE_UP=$(git rev-parse --short=8 upstream/main)" >> "$GITHUB_ENV"
+      - name: Select uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.12"
+      - name: Resolve the framework and apply its Arabic patch
+        run: |
+          uv run --no-project https://raw.githubusercontent.com/SomeoneIsWorking/psxport/main/tools/psxport_fetch.py --auto
+          echo "FRAMEWORK_UP=$(git -C external/psxport rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          git -C external/psxport -c user.name="Arabic build" -c user.email="arabic-build@users.noreply.github.com" \
+            am --3way "$PWD/arabic/psxport-arabic.patch"
+      - name: Skip when this pair is already built
+        id: tag
+        run: |
+          TAG="arabic-${TITLE_UP}-${FRAMEWORK_UP}-${GITHUB_SHA::7}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "built=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the AppImage in upstream's container
+        if: steps.tag.outputs.built != 'yes'
+        run: >-
+          uv run --frozen python external/psxport/tools/port/appimage_container.py --engine docker
+          --product tomba2_port --version "${{ steps.tag.outputs.tag }}" --allow-dirty
+      - name: Publish it
+        if: steps.tag.outputs.built != 'yes'
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --target arabic-build \
+            --title "Tomba Arabic (${{ steps.tag.outputs.tag }})" \
+            --notes "Upstream psx-tomba ${TITLE_UP} and psxport ${FRAMEWORK_UP} with Arabic support. Bring the Arabic disc."
+          gh release upload "${{ steps.tag.outputs.tag }}" --repo "$GITHUB_REPOSITORY" build/release/*.AppImage
